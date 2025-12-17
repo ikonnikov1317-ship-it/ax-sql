@@ -1,0 +1,250 @@
+--alexey.ikonnikov
+--17/12/2025
+--для мониторинга блокировок
+			DECLARE @tableHTML NVARCHAR(MAX) = '',
+					@recipient NVARCHAR(500) = N'email@ax.ru',  -- Основные получатели
+					@copy_recipient NVARCHAR(500) = N'copy@ax.ru',  -- Копия
+					@sub NVARCHAR(500) = N'Древо блокировок в БД - ' + CONVERT(NVARCHAR(20), GETDATE(), 120),
+					@has_blocking BIT = 0,
+					@wait_sec int=600;
+
+
+
+					--select @wait_sec*1000
+			-- Проверяем наличие долгих блокировок
+			IF EXISTS (
+				SELECT TOP(1) 0
+				FROM sys.dm_exec_requests
+				WHERE wait_type LIKE 'LCK%'
+					  AND wait_time >@wait_sec*1000
+			)
+			BEGIN
+				SET @has_blocking = 1;
+        
+				-- Создаем временные таблицы
+				CREATE TABLE #T (
+					SPID INT,
+					BLOCKED INT,
+					BATCH NVARCHAR(MAX)
+				);
+
+				CREATE TABLE #BlockingResults (
+					BLOCKING_TREE NVARCHAR(MAX),
+					host_name NVARCHAR(128),
+					context_info NVARCHAR(128),
+					CAPTION NVARCHAR(500),
+					SPID INT,
+					row_num INT IDENTITY(1,1)
+				);
+
+				-- Заполняем временную таблицу с информацией о процессах
+				INSERT INTO #T (SPID, BLOCKED, BATCH)
+				SELECT SPID, 
+					   BLOCKED, 
+					   REPLACE(REPLACE(COALESCE(T.TEXT, R.cmd), CHAR(10), ' '), CHAR(13), ' ') AS BATCH
+				FROM sys.sysprocesses R 
+				OUTER APPLY sys.dm_exec_sql_text(R.SQL_HANDLE) T;
+
+				-- CTE для построения дерева блокировок
+				WITH BLOCKERS (SPID, BLOCKED, LEVEL, BATCH)
+				AS
+				(
+					SELECT SPID,
+						   BLOCKED,
+						   CAST(REPLICATE('0', 4 - LEN(CAST(SPID AS VARCHAR))) + CAST(SPID AS VARCHAR) AS VARCHAR(1000)) AS LEVEL,
+						   BATCH 
+					FROM #T R
+					WHERE (BLOCKED = 0 OR BLOCKED = SPID)
+						  AND EXISTS (SELECT * FROM #T R2 WHERE R2.BLOCKED = R.SPID AND R2.BLOCKED <> R2.SPID)
+					UNION ALL
+					SELECT R.SPID,
+						   R.BLOCKED,
+						   CAST(BLOCKERS.LEVEL + RIGHT(CAST((1000 + R.SPID) AS VARCHAR(100)), 4) AS VARCHAR(1000)) AS LEVEL,
+						   R.BATCH 
+					FROM #T AS R
+					INNER JOIN BLOCKERS ON R.BLOCKED = BLOCKERS.SPID 
+					WHERE R.BLOCKED > 0 AND R.BLOCKED <> R.SPID
+				),
+				-- CTE для получения контекстной информации
+				CONTEXT (session_id, login_name, host_name, program_name, [context_info], AX_SessionID,AX_USERID,AX_CLIENTCOMPUTER, CAPTION)
+				AS (
+					SELECT 
+						s.session_id,
+						s.login_name,
+						s.host_name,
+						s.program_name,
+						[context_info] = CAST(context_info AS VARCHAR(128)),
+						AX_SessionID = SUBSTRING(RTRIM(LTRIM(CAST(context_info AS VARCHAR(128)))),
+												CHARINDEX(' ', RTRIM(LTRIM(CAST(context_info AS VARCHAR(128)))), 0),
+												CHARINDEX(' ', RTRIM(LTRIM(CAST(context_info AS VARCHAR(128)))), 
+														  CHARINDEX(' ', RTRIM(LTRIM(CAST(context_info AS VARCHAR(128)))), 0) + 1) -
+														  CHARINDEX(' ', RTRIM(LTRIM(CAST(context_info AS VARCHAR(128)))), 0)
+												),
+						AX_USERID=ax_sess.USERID,
+						AX_CLIENTCOMPUTER=ax_sess.CLIENTCOMPUTER,
+						(select top(1) bj.CAPTION 
+						 from [DB_AX].dbo.BATCH bj 
+						 where bj.SessionIdx = ax_sess.SESSIONID AND bj.STATUS IN (2,7)) AS Batch_Job_Description
+					FROM sys.dm_exec_sessions s
+					LEFT JOIN [DB_AX].dbo.SysClientSessions ax_sess 
+						ON ax_sess.SESSIONID = SUBSTRING(RTRIM(LTRIM(CAST(context_info AS VARCHAR(128)))),
+														CHARINDEX(' ', RTRIM(LTRIM(CAST(context_info AS VARCHAR(128)))), 0),
+														CHARINDEX(' ', RTRIM(LTRIM(CAST(context_info AS VARCHAR(128)))), 
+																  CHARINDEX(' ', RTRIM(LTRIM(CAST(context_info AS VARCHAR(128)))), 0) + 1) -
+																  CHARINDEX(' ', RTRIM(LTRIM(CAST(context_info AS VARCHAR(128)))), 0)
+														)
+					
+					WHERE s.is_user_process = 1
+						AND (s.program_name LIKE '%AX%' OR s.program_name LIKE '%Batch%')
+				)
+
+				-- Сохраняем результаты во временную таблицу
+				INSERT INTO #BlockingResults (BLOCKING_TREE, host_name, context_info, CAPTION, SPID)
+				SELECT N'    ' + REPLICATE(N'|         ', LEN(LEVEL) / 4 - 1) +
+						CASE WHEN (LEN(LEVEL) / 4 - 1) = 0
+							THEN 'HEAD -  '
+							ELSE '|------  ' END
+						+ CAST(SPID AS NVARCHAR(10)) + N' ' + BATCH AS BLOCKING_TREE,
+						CTX.host_name,
+						CTX.context_info,
+						CAPTION=concat(N'AX_SessionID: ',CAST(isnull(AX_SessionID,'') as nvarchar(50)),CHAR(10),
+									   N'AX_USERID: ',CAST(isnull(AX_USERID,'') as nvarchar(50)),CHAR(10),
+									   N'AX_CLIENTCOMPUTER: ',CAST(isnull(AX_CLIENTCOMPUTER,'') as nvarchar(50)),CHAR(10),
+									   N'CAPTION: ',CAST(isnull(CAPTION,'') as nvarchar(50))
+									   ),
+						B.SPID
+				FROM BLOCKERS B
+				LEFT JOIN CONTEXT CTX ON CTX.session_id = B.SPID
+				ORDER BY LEVEL;
+
+				-- Формируем HTML-таблицу правильно
+				IF EXISTS (SELECT top(1) 1 FROM #BlockingResults)
+				BEGIN
+					-- Начинаем формировать HTML
+					SET @tableHTML = 
+						N'<html><head><style>' +
+						N'table {border-collapse: collapse; width: 100%; font-family: Arial, sans-serif; font-size: 11px;}' +
+						N'th {background-color: #4CAF50; color: white; padding: 8px; text-align: left; border: 1px solid #ddd; font-weight: bold;}' +
+						N'td {padding: 6px; border: 1px solid #ddd; vertical-align: top; word-wrap: break-word;}' +
+						N'tr:nth-child(even) {background-color: #f9f9f9;}' +
+						N'.tree {font-family: Consolas, monospace; font-size: 10px; white-space: pre-wrap;}' +
+						N'.context {max-width: 200px; white-space: normal;}' +
+						N'.description {max-width: 300px; white-space: pre-wrap; font-size: 10px; line-height: 1.3;}' +
+						N'.host {max-width: 150px;}' +
+						N'</style></head><body>' +
+						N'<h1>Длительные блокировки в базе данных (> ' + CAST(@wait_sec AS NVARCHAR(10)) + N' секунд)</h1>' +
+						N'<h2>В списке древо со всеми блокировками в базе, какая долгая догадайся сам (пока сам, позже подсветим)</h2>' +
+						N'<p><strong>Время обнаружения:</strong> ' + CONVERT(NVARCHAR(20), GETDATE(), 120) + N'</p>' +
+						N'<p><strong>Критерий:</strong> ожидания типа LCK% более ' + CAST(@wait_sec AS NVARCHAR(10)) + N' секунд</p>' +
+						N'<br/>' +
+						N'<table cellpadding="3" cellspacing="0">' +
+						N'<tr>' +
+						N'<th width="40%">Древо блокировок<br/><small>(SPID и запрос)</small></th>' +
+						N'<th width="10%">Хост</th>' +
+						N'<th width="15%">Контекст AX</th>' +
+						N'<th width="20%">Детали пакетного задания</th>' +
+						N'</tr>';
+
+					-- Добавляем строки таблицы
+					DECLARE @tree NVARCHAR(MAX), @host NVARCHAR(128), @context NVARCHAR(128), @caption NVARCHAR(MAX);
+					DECLARE @row_count INT = 1, @total_rows INT;
+            
+					SELECT @total_rows = COUNT(*) FROM #BlockingResults;
+            
+					DECLARE block_cursor CURSOR FOR
+						SELECT BLOCKING_TREE, host_name, context_info, CAPTION
+						FROM #BlockingResults
+     
+            
+					OPEN block_cursor;
+            
+					FETCH NEXT FROM block_cursor INTO @tree, @host, @context, @caption;
+            
+					WHILE @@FETCH_STATUS = 0
+					BEGIN
+						-- Обрезаем слишком длинный SQL для лучшего отображения
+						DECLARE @short_tree NVARCHAR(MAX);
+						SET @short_tree = @tree;
+                
+						-- Если текст слишком длинный, обрезаем его
+						IF LEN(@short_tree) > 500
+						BEGIN
+							SET @short_tree = LEFT(@short_tree, 300) + N'... [обрезано]';
+						END
+                
+						SET @tableHTML = @tableHTML + 
+							N'<tr>' +
+							N'<td class="tree" title="' + REPLACE(ISNULL(@tree, N''), '"', '&quot;') + N'">' + 
+							ISNULL(@short_tree, '') + N'</td>' +
+							N'<td class="host">' + ISNULL(@host, '') + N'</td>' +
+							N'<td class="context">' + ISNULL(@context, '') + N'</td>' +
+							N'<td class="description">' + ISNULL(@caption, '') + N'</td>' +
+							N'</tr>';
+                
+						SET @row_count = @row_count + 1;
+						FETCH NEXT FROM block_cursor INTO @tree, @host, @context, @caption;
+					END
+            
+					CLOSE block_cursor;
+					DEALLOCATE block_cursor;
+            
+					SET @tableHTML = @tableHTML + 
+						N'</table>' +
+						N'<br/><br/>' +
+						N'<div style="background-color: #fff3cd; border: 1px solid #ffeaa7; padding: 12px; border-radius: 4px;">' +
+						N'<h3 style="margin-top: 0; color: #856404;">📋 Информация по колонкам:</h3>' +
+						N'<ul style="margin-bottom: 0;">' +
+						N'<li><strong>Древо блокировок:</strong> Иерархия блокировок, где HEAD - корневой блокирующий процесс</li>' +
+						N'<li><strong>Хост:</strong> Сервер/компьютер, с которого выполняется запрос</li>' +
+						N'<li><strong>Контекст AX:</strong> Информация о сессии Dynamics AX</li>' +
+						N'<li><strong>Детали пакетного задания:</strong> AX Session ID, User ID, Client Computer и описание задания</li>' +
+						N'</ul>' +
+						N'</div>' +
+						N'<br/>' +
+						N'<p><strong>📊 Всего найдено блокировок:</strong> ' + CAST(@total_rows AS NVARCHAR(10)) + '</p>' +
+						N'<div style="background-color: #f8d7da; border: 1px solid #f5c6cb; padding: 12px; border-radius: 4px; color: #721c24;">' +
+						--N'<strong>⚠️ Требуется немедленное вмешательство!</strong>' +
+						N'</div>' +
+						--N'<p><em>Примечание: Для просмотра полного текста запроса наведите курсор на ячейку в колонке "Древо блокировок"</em></p>' +
+						N'</body></html>';
+				END
+
+				-- Очистка временных таблиц
+				DROP TABLE #T;
+				DROP TABLE #BlockingResults;
+			END
+
+			-- Отправка письма при наличии блокировок
+			IF @has_blocking = 1 AND @tableHTML != ''
+			BEGIN
+				EXEC msdb.dbo.sp_send_dbmail 
+					@profile_name = 'sendmail',
+					@recipients = @recipient,
+					@copy_recipients = @copy_recipient,
+					@subject = @sub,
+					@body = @tableHTML,
+					@body_format = 'HTML',
+					@importance = 'High';
+			WAITFOR DELAY '00:10' -- Ждем 10 минут
+			IF NOT EXISTS ( SELECT TOP(1) 0
+							FROM sys.dm_exec_requests
+							WHERE wait_type LIKE 'LCK%'
+									AND wait_time >@wait_sec*1000
+							)
+			BEGIN
+
+			   EXEC msdb.dbo.sp_send_dbmail 
+					@profile_name = 'sendmail',
+					@recipients = @recipient,
+					@copy_recipients = @copy_recipient,
+					@subject = @sub,
+					@body = N'Блокировок не обноружено';
+
+			END
+
+			END
+
+
+
+
+
