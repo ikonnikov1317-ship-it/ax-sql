@@ -42,7 +42,7 @@ BEGIN
 
 			--Выводим из пустой пакетной группы в группу stop (под этой группой пакеты не работают)
 					UPDATE bg set GROUPID='Stop'
-					FROM [AXDB2].[dbo].[BATCHSERVERGROUP] bg
+					FROM [DB].[dbo].[BATCHSERVERGROUP] bg
 					where GROUPID=N''
 						and SERVERID=N'Batch:'+@ServerName+N'';
 					
@@ -52,7 +52,7 @@ BEGIN
 					--Проверяем каждые 10 секунд, что задания перестали выполняться на сервере
 					while exists (
 									select top(1) ''
-									from [AXDB2].[dbo].[Batch] b
+									from [DB].[dbo].[Batch] b
 									where status=2 --Выполнение
 										  and COMPANY=N'FMT'
 										  and SERVERID=N'Batch:'+@ServerName+N'')
@@ -121,7 +121,7 @@ BEGIN
 					--Ждем когда стартанут первые задания и переходим к другому серверу
 						while not exists (
 									select top(1) ''
-									from [AXDB2].[dbo].[Batch] b
+									from [DB].[dbo].[Batch] b
 									where status=2 --Выполнение
 										  and COMPANY=N'FMT'
 										  and SERVERID=N'Batch:'+@ServerName+N'')
