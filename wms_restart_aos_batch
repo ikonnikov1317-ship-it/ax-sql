@@ -1,0 +1,151 @@
+USE [DB]
+GO
+/****** Object:  StoredProcedure [dbo].[wms_restart_aos_batch]    Script Date: 18.12.2025 01:04:51 ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+-- =============================================
+-- Author:		alexey.ikonnikov
+-- Create date: 02.10.2024
+-- Description:	Перезапуск пакетных аосов по расписанию
+-- =============================================
+ALTER PROCEDURE [dbo].[wms_restart_aos_batch]
+AS
+BEGIN
+	SET NOCOUNT ON;
+		Declare @SQLString nvarchar(512),
+				@Status nvarchar(25)='',
+				@ServerName nvarchar(50),
+				@message nvarchar(500)='';
+
+
+
+		Declare @ResultsTable TABLE ([Output] NVARCHAR(100));
+		Declare @ServersTable TABLE (ServerName NVARCHAR(100));
+
+		insert into @ServersTable (ServerName) values (N'D365-01');
+		insert into @ServersTable (ServerName) values (N'D365-02');
+
+		--EXEC [dbo].[usp_SendMessage] @message = N'Перезапуск пакетных серверов начнется через 1 минут' ,@GROUPS=N'IT';
+		--WAITFOR DELAY '00:00:59'; 
+
+			DECLARE wms_restart_batch_aos_service CURSOR FOR	
+			SELECT ServerName 
+			FROM @ServersTable   
+			OPEN wms_restart_batch_aos_service;  
+			FETCH NEXT FROM wms_restart_batch_aos_service INTO @ServerName;
+
+			--В цикле перезагружаем сервера
+			WHILE @@FETCH_STATUS = 0
+			BEGIN  
+
+			--Выводим из пустой пакетной группы в группу stop (под этой группой пакеты не работают)
+					UPDATE bg set GROUPID='Stop'
+					FROM [AXDB2].[dbo].[BATCHSERVERGROUP] bg
+					where GROUPID=N''
+						and SERVERID=N'Batch:'+@ServerName+N'';
+					
+					set @message=N''+@ServerName+N' Установлена пакетная группа "Stop"'
+					EXEC [dbo].[usp_SendMessage] @message = @message ,@GROUPS=N'IT';
+
+					--Проверяем каждые 10 секунд, что задания перестали выполняться на сервере
+					while exists (
+									select top(1) ''
+									from [AXDB2].[dbo].[Batch] b
+									where status=2 --Выполнение
+										  and COMPANY=N'FMT'
+										  and SERVERID=N'Batch:'+@ServerName+N'')
+						  begin
+							 WAITFOR DELAY '00:00:10'; 
+						
+						  end 
+
+					--Остановка фабрика
+					set @SQLString='PowerShell.exe -command "Invoke-Command -FilePath C:\Scripts\Stop-SFServices.ps1 -ComputerName '+@ServerName+N'"';
+					execute xp_cmdshell @SQLString;
+					set @message= N''+@ServerName+N' Останавливаю службу SF';
+					EXEC [dbo].[usp_SendMessage] @message = @message,@GROUPS=N'IT';
+
+					--Ждем остановки
+					while @Status<>'Stopped'
+					BEGIN
+								DELETE @ResultsTable --ikonnikov.av 22082025 Очистка табличной переменной 
+								SET @Status='';
+							
+								SET @SQLString='execute xp_cmdshell ''PowerShell.exe -command "Invoke-Command -FilePath C:\Scripts\Status-SFServices.ps1 -ComputerName '+@ServerName+N'"''';
+
+								INSERT INTO @ResultsTable
+								EXEC sp_executesql @SQLString
+								SELECT @Status=rtrim(ltrim(substring([Output],53,15)))
+								FROM @ResultsTable
+								where [Output] like N'%D365%'
+
+								WAITFOR DELAY '00:00:05'; 
+					END
+					set @message= N''+@ServerName+N' Служба SF остановлена';
+					EXEC [dbo].[usp_SendMessage] @message =@message,@GROUPS=N'IT';
+
+					--Запуск фабрика
+					set @SQLString='PowerShell.exe -command "Invoke-Command -FilePath C:\Scripts\Start-SFServices.ps1 -ComputerName '+@ServerName+N'"';
+					execute xp_cmdshell @SQLString;
+					set @message=N''+@ServerName+N' Запускаю службу SF';
+					EXEC [dbo].[usp_SendMessage] @message = @message ,@GROUPS=N'IT';
+
+					--Ждем запуска
+					while @Status<>'Running'
+					BEGIN
+								DELETE @ResultsTable --ikonnikov.av 22082025 Очистка табличной переменной 
+								SET @Status='';
+								SET @SQLString='execute xp_cmdshell ''PowerShell.exe -command "Invoke-Command -FilePath C:\Scripts\Status-SFServices.ps1 -ComputerName '+@ServerName+N'"''';
+
+								INSERT INTO @ResultsTable
+								EXEC sp_executesql @SQLString
+								SELECT @Status=rtrim(ltrim(substring([Output],53,15)))
+								FROM @ResultsTable
+								where [Output] like N'%D365%';
+
+								WAITFOR DELAY '00:00:05';
+					END
+					set @message=N''+@ServerName+N' Служба SF запущена';
+					EXEC [dbo].[usp_SendMessage] @message = @message,@GROUPS=N'IT';						
+					
+					--Возвращаем aos в пустую пакетную группу
+					UPDATE bg set GROUPID=''
+					FROM [AXDB2].[dbo].[BATCHSERVERGROUP] bg
+					where GROUPID=N'Stop'
+						and SERVERID=N'Batch:'+@ServerName+N'';
+					set @message=N''+@ServerName+N' Установлена пакетная группа ""';
+					EXEC [dbo].[usp_SendMessage] @message = @message,@GROUPS=N'IT'; 
+
+					--Ждем когда стартанут первые задания и переходим к другому серверу
+						while not exists (
+									select top(1) ''
+									from [AXDB2].[dbo].[Batch] b
+									where status=2 --Выполнение
+										  and COMPANY=N'FMT'
+										  and SERVERID=N'Batch:'+@ServerName+N'')
+						  begin
+							 WAITFOR DELAY '00:00:10'; 
+						  end
+					set @message=N''+@ServerName+N' Есть задания в статусе выполнения""';
+					EXEC [dbo].[usp_SendMessage] @message = @message,@GROUPS=N'IT'; 
+
+					--Добавляем принтеры на аосы
+					set @SQLString=N'PowerShell.exe -command "Invoke-Command -FilePath C:\Scripts\add_print-SFServices.ps1 -ComputerName '+@ServerName+N'"';
+					execute xp_cmdshell @SQLString;
+					set @message=N''+@ServerName+N' Запустил add_print""';
+					EXEC [dbo].[usp_SendMessage] @message = @message,@GROUPS=N'IT'; 
+			
+			FETCH NEXT FROM wms_restart_batch_aos_service INTO @ServerName; 
+			END
+			CLOSE wms_restart_batch_aos_service;  
+			DEALLOCATE wms_restart_batch_aos_service; 	 
+					
+			EXEC [dbo].[usp_SendMessage] @message = N'Перезапуск пакетных серверов завершен' ,@GROUPS=N'IT';
+		
+			 
+					
+			 END
+			  
+
